@@ -1,0 +1,8 @@
+pandas
+openpyxl
+streamlit
+playwright
+python-dotenv
+requests
+sqlalchemy
+psycopg2-binary

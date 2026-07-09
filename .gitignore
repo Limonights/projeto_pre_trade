@@ -1,0 +1,37 @@
+# Banco / dados
+banco/
+saida/
+logs/
+*.sqlite
+*.db
+*.xlsx
+*.xlsm
+*.xls
+*.csv
+*.zip
+*.json
+
+# Credenciais
+.env
+*.env
+credentials.json
+token.json
+
+# Everysk / navegador
+everysk/chrome_profile_everysk/
+saida/everysk/json_reports_api/
+saida/everysk/diagnostico_api/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env/
+
+# Sistema
+.DS_Store
+Thumbs.db
+# Bases brutas B3/ISIN
+fontes_b3/isinp/*
+!fontes_b3/isinp/.gitkeep

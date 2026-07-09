@@ -1,0 +1,2534 @@
+import sys
+import json
+import time
+import base64
+import hashlib
+import traceback
+import unicodedata
+from pathlib import Path
+from datetime import datetime
+
+import requests
+import pandas as pd
+from openpyxl import load_workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+
+
+# =============================================================================
+# OBJETIVO
+# =============================================================================
+# Script ANBIMA para pré-trade em formato Everysk-like.
+#
+# Ponto importante da documentação:
+# - Debêntures / Debêntures+ NÃO retornam ISIN no endpoint de preço.
+# - REUNE Prévias retorna codigo / codigo_bvmf / codigo_isin.
+# - FIDC retorna isin.
+# - Títulos Públicos costuma retornar codigo_isin.
+# - CRI/CRA retorna codigo_ativo, mas pode precisar de enriquecimento via REUNE.
+#
+# Portanto:
+# 1. Puxa preços/cadastros via endpoints de preço.
+# 2. Puxa REUNE para montar de-para codigo_ativo -> ISIN.
+# 3. Enriquece a base principal antes de montar DS/CL.
+# 4. Se ainda faltar, usa bases externas opcionais em bases_isin.
+# =============================================================================
+
+
+# =============================================================================
+# CONFIGURAÇÕES
+# =============================================================================
+
+PASTA_PROJETO = Path(r"C:\Users\lemuel.dias\Desktop\Projeto_Pre_Trade")
+PASTA_SAIDA = PASTA_PROJETO / "saida"
+PASTA_CONFIG = PASTA_PROJETO / "config"
+PASTA_BASES_ISIN = PASTA_PROJETO / "bases_isin"
+PASTA_DOWNLOADS = Path(r"C:\Users\lemuel.dias\Downloads")
+
+ARQUIVO_CREDENCIAL = PASTA_CONFIG / "credencial_anbima.json"
+ARQUIVO_DEPARA_ISIN = PASTA_PROJETO / "depara_isin.xlsx"
+
+# Opcional: se algum desses arquivos existir, o script tenta usar para completar ISIN.
+ARQUIVOS_ISIN_FIXOS = [
+    ARQUIVO_DEPARA_ISIN,
+    PASTA_DOWNLOADS / "CotasVsISIN.xlsx",
+    PASTA_DOWNLOADS / "resultado_isin_b3.xlsx",
+    PASTA_DOWNLOADS / "base_isin_b3.xlsx",
+    PASTA_DOWNLOADS / "Base_ISIN_B3.xlsx",
+]
+
+AMBIENTE = "producao"  # producao ou sandbox
+BASE_URL_PROD = "https://api.anbima.com.br"
+BASE_URL_SANDBOX = "https://api-sandbox.anbima.com.br"
+
+# Compatibilidade com seu Bot Monitoramento Debêntures.
+# Se não houver JSON de credencial, o script tenta usar esse feeder.
+CAMINHO_SERVICES_ANBIMA = Path(r"X:\Solutions_Team\anbima_feeder\services")
+
+PORT_NAME_PADRAO = "ANBIMA_UNIVERSO"
+PORT_BASE_CURRENCY = "BRL"
+
+QTD_DIAS_UTEIS_BUSCA = 20
+PEGAR_SOMENTE_DATA_MAIS_RECENTE_COM_RETORNO = True
+
+# REUNE é o principal caminho para preencher ISIN de debêntures/CRI/CRA.
+USAR_REUNE_PREVIAS = True
+USAR_REUNE_NEGOCIACOES = True
+
+PAUSA_API = 0.10
+
+
+# =============================================================================
+# ENDPOINTS
+# =============================================================================
+
+ENDPOINTS_PRECOS = [
+    {
+        "nome": "debentures",
+        "endpoint": "/feed/precos-indices/v1/debentures/mercado-secundario",
+        "classe_forcada": "DEBENTURE",
+        "asset_class": "Fixed Income",
+        "asset_subclass": "Private Fixed Income",
+        "instrument_type": "Corporate Bond",
+        "usa_data": True,
+    },
+    {
+        "nome": "debentures_plus",
+        "endpoint": "/feed/precos-indices/v1/debentures-mais/mercado-secundario",
+        "classe_forcada": "DEBENTURE_PLUS",
+        "asset_class": "Fixed Income",
+        "asset_subclass": "Private Fixed Income",
+        "instrument_type": "Corporate Bond",
+        "usa_data": True,
+    },
+    {
+        "nome": "titulos_publicos",
+        "endpoint": "/feed/precos-indices/v1/titulos-publicos/mercado-secundario-TPF",
+        "classe_forcada": "TITULO_PUBLICO",
+        "asset_class": "Fixed Income",
+        "asset_subclass": "Public Fixed Income",
+        "instrument_type": "Government Bond",
+        "usa_data": True,
+    },
+    {
+        "nome": "fidc",
+        "endpoint": "/feed/precos-indices/v1/fidc/mercado-secundario",
+        "classe_forcada": "FIDC",
+        "asset_class": "Fixed Income",
+        "asset_subclass": "Private Fixed Income",
+        "instrument_type": "FIDC",
+        "usa_data": True,
+    },
+    {
+        "nome": "cri_cra",
+        "endpoint": "/feed/precos-indices/v1/cri-cra/mercado-secundario",
+        "classe_forcada": "CRI_CRA",
+        "asset_class": "Fixed Income",
+        "asset_subclass": "Private Fixed Income",
+        "instrument_type": "CRI/CRA",
+        "usa_data": True,
+    },
+]
+
+INSTRUMENTOS_REUNE = [
+    "debenture",
+    "cri",
+    "cra",
+    "cff",
+]
+
+# Carteiras teóricas de índices ajudam a enriquecer ISIN de debêntures.
+# Pela documentação, elas trazem codigo_titulo + codigo_isin_titulo.
+ENDPOINTS_INDICES_ISIN = [
+    {
+        "nome": "ida_carteira_teorica_indices_mais",
+        "endpoint": "/feed/precos-indices/v1/indices-mais/carteira-teorica-ida",
+        "fonte_isin": "IDA_CARTEIRA_TEORICA_INDICES_MAIS",
+    },
+    {
+        "nome": "ida_carteira_teorica_indices",
+        "endpoint": "/feed/precos-indices/v1/indices/carteira-teorica-ida",
+        "fonte_isin": "IDA_CARTEIRA_TEORICA_INDICES",
+    },
+    {
+        "nome": "ida_liq_previa",
+        "endpoint": "/feed/precos-indices/v1/ida-liq/previa-carteira-teorica-ida-liq",
+        "fonte_isin": "IDA_LIQ_PREVIA",
+    },
+    {
+        "nome": "ida_liq_carteira",
+        "endpoint": "/feed/precos-indices/v1/ida-liq/carteira-teorica-ida",
+        "fonte_isin": "IDA_LIQ_CARTEIRA",
+    },
+    # Alguns ambientes documentam esses caminhos em indices-mais.
+    {
+        "nome": "ida_liq_previa_indices_mais",
+        "endpoint": "/feed/precos-indices/v1/indices-mais/previa-carteira-teorica-ida-liq",
+        "fonte_isin": "IDA_LIQ_PREVIA_INDICES_MAIS",
+    },
+    {
+        "nome": "ida_liq_carteira_indices_mais",
+        "endpoint": "/feed/precos-indices/v1/indices-mais/carteira-teorica-ida-liq",
+        "fonte_isin": "IDA_LIQ_CARTEIRA_INDICES_MAIS",
+    },
+]
+
+
+# =============================================================================
+# HELPERS
+# =============================================================================
+
+def print_bloco(titulo):
+    print("\n" + "=" * 100)
+    print(titulo)
+    print("=" * 100)
+
+
+def normalizar_texto(texto):
+    if pd.isna(texto):
+        return ""
+
+    texto = str(texto).strip()
+    texto = unicodedata.normalize("NFKD", texto)
+    texto = "".join(c for c in texto if not unicodedata.combining(c))
+    texto = texto.upper()
+    texto = texto.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    texto = " ".join(texto.split())
+
+    return texto
+
+
+def normalizar_nome_coluna(coluna):
+    texto = normalizar_texto(coluna)
+    texto = texto.replace(" ", "_")
+    texto = texto.replace("-", "_")
+    texto = texto.replace("/", "_")
+    texto = texto.replace(".", "")
+    texto = texto.replace("(", "")
+    texto = texto.replace(")", "")
+    texto = texto.replace("%", "PCT")
+    texto = "_".join([p for p in texto.split("_") if p])
+
+    return texto.lower()
+
+
+def converter_numero(valor):
+    if pd.isna(valor):
+        return pd.NA
+
+    texto = str(valor).strip()
+
+    if texto == "" or texto.lower() in ["nan", "none", "null", "nat", "-", "--"]:
+        return pd.NA
+
+    texto = (
+        texto.replace("%", "")
+        .replace("R$", "")
+        .replace(" ", "")
+        .replace("\xa0", "")
+    )
+
+    if "." in texto and "," in texto:
+        texto = texto.replace(".", "").replace(",", ".")
+    elif "," in texto and "." not in texto:
+        texto = texto.replace(",", ".")
+
+    return pd.to_numeric(texto, errors="coerce")
+
+
+def encontrar_coluna(df, candidatos):
+    if df.empty:
+        return None
+
+    mapa = {normalizar_nome_coluna(c): c for c in df.columns}
+
+    for candidato in candidatos:
+        candidato_norm = normalizar_nome_coluna(candidato)
+
+        if candidato_norm in mapa:
+            return mapa[candidato_norm]
+
+    for col_norm, col_original in mapa.items():
+        for candidato in candidatos:
+            candidato_norm = normalizar_nome_coluna(candidato)
+
+            if candidato_norm in col_norm or col_norm in candidato_norm:
+                return col_original
+
+    return None
+
+
+def converter_retorno_para_dataframe(retorno):
+    if retorno is None:
+        return pd.DataFrame()
+
+    if isinstance(retorno, pd.DataFrame):
+        return retorno.copy()
+
+    if isinstance(retorno, str):
+        try:
+            retorno = json.loads(retorno)
+        except Exception:
+            return pd.DataFrame({"retorno_texto": [retorno]})
+
+    if isinstance(retorno, list):
+        return pd.json_normalize(retorno)
+
+    if isinstance(retorno, dict):
+        chaves_possiveis = [
+            "data",
+            "dados",
+            "content",
+            "result",
+            "results",
+            "items",
+            "response",
+            "debentures",
+            "mercado_secundario",
+            "titulos_publicos",
+            "fundos",
+            "ativos",
+            "instrumentos",
+        ]
+
+        for chave in chaves_possiveis:
+            if chave in retorno:
+                valor = retorno[chave]
+
+                if isinstance(valor, list):
+                    return pd.json_normalize(valor)
+
+                if isinstance(valor, dict):
+                    for sub_chave in chaves_possiveis:
+                        if sub_chave in valor and isinstance(valor[sub_chave], list):
+                            return pd.json_normalize(valor[sub_chave])
+
+                    return pd.json_normalize(valor)
+
+        return pd.json_normalize(retorno)
+
+    return pd.DataFrame({"retorno": [str(retorno)]})
+
+
+def gerar_datas_uteis_decrescente(qtd_dias):
+    hoje = pd.Timestamp.today().normalize()
+    datas = pd.bdate_range(end=hoje, periods=qtd_dias)
+    datas = sorted(datas, reverse=True)
+    return [d.strftime("%Y-%m-%d") for d in datas]
+
+
+def valor_valido(valor):
+    if pd.isna(valor):
+        return False
+
+    texto = str(valor).strip().upper()
+
+    if texto in ["", "NAN", "NONE", "<NA>", "NULL", "NAT"]:
+        return False
+
+    return True
+
+
+def md5_curto(texto):
+    texto = "" if pd.isna(texto) else str(texto)
+    return hashlib.md5(texto.encode("utf-8")).hexdigest()[:12].upper()
+
+
+# =============================================================================
+# AUTENTICAÇÃO
+# =============================================================================
+
+def get_base_url():
+    if AMBIENTE.lower() == "sandbox":
+        return BASE_URL_SANDBOX
+
+    return BASE_URL_PROD
+
+
+def carregar_credenciais_json():
+    """
+    Espera um arquivo:
+    C:\\Users\\lemuel.dias\\Desktop\\Projeto_Pre_Trade\\config\\credencial_anbima.json
+
+    Formato:
+    {
+      "client_id": "...",
+      "client_secret": "...",
+      "ambiente": "producao"
+    }
+    """
+
+    if not ARQUIVO_CREDENCIAL.exists():
+        return {}
+
+    with open(ARQUIVO_CREDENCIAL, "r", encoding="utf-8") as f:
+        dados = json.load(f)
+
+    return dados
+
+
+def gerar_token_oauth(client_id, client_secret):
+    url = f"{get_base_url()}/oauth/access-token"
+
+    credenciais = f"{client_id}:{client_secret}".encode("utf-8")
+    credenciais_b64 = base64.b64encode(credenciais).decode("utf-8")
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Basic {credenciais_b64}",
+    }
+
+    payload = {
+        "grant_type": "client_credentials"
+    }
+
+    response = requests.post(url, headers=headers, json=payload, timeout=60)
+
+    # A ANBIMA pode retornar 200 ou 201 quando o token é gerado com sucesso.
+    if response.status_code not in [200, 201]:
+        raise RuntimeError(
+            "Erro ao gerar access_token ANBIMA.\n"
+            f"Status: {response.status_code}\n"
+            f"Resposta: {response.text}"
+        )
+
+    dados = response.json()
+    access_token = dados.get("access_token")
+
+    if not access_token:
+        raise RuntimeError(f"Resposta OAuth sem access_token: {dados}")
+
+    return access_token
+
+
+def extrair_headers_do_feeder(feeder):
+    """
+    Tenta extrair headers/token/client_id do Anbima_feeder interno.
+
+    Como a classe é interna, a busca é flexível:
+    - feeder.headers
+    - feeder.session.headers
+    - access_token/token/client_id como atributos
+    - dicionários internos que contenham client_id/access_token
+
+    Se o feeder não expuser os headers, o script avisa e pede o JSON.
+    """
+
+    candidatos_dict = []
+
+    for attr in ["headers", "header", "_headers", "auth_headers"]:
+        if hasattr(feeder, attr):
+            valor = getattr(feeder, attr)
+            if isinstance(valor, dict):
+                candidatos_dict.append(valor)
+
+    if hasattr(feeder, "session"):
+        session = getattr(feeder, "session")
+        if hasattr(session, "headers"):
+            try:
+                candidatos_dict.append(dict(session.headers))
+            except Exception:
+                pass
+
+    try:
+        if isinstance(feeder.__dict__, dict):
+            candidatos_dict.append(feeder.__dict__)
+    except Exception:
+        pass
+
+    for d in candidatos_dict:
+        client_id = (
+            d.get("client_id")
+            or d.get("Client-Id")
+            or d.get("CLIENT_ID")
+            or d.get("x-client-id")
+        )
+
+        access_token = (
+            d.get("access_token")
+            or d.get("Access-Token")
+            or d.get("ACCESS_TOKEN")
+        )
+
+        auth = d.get("Authorization") or d.get("authorization")
+        if not access_token and auth and "bearer" in str(auth).lower():
+            access_token = str(auth).split()[-1]
+
+        if client_id and access_token:
+            return {
+                "Content-Type": "application/json",
+                "client_id": client_id,
+                "access_token": access_token,
+            }
+
+    client_id = None
+    access_token = None
+
+    for attr in ["client_id", "CLIENT_ID", "anbima_client_id"]:
+        if hasattr(feeder, attr):
+            client_id = getattr(feeder, attr)
+            if client_id:
+                break
+
+    for attr in ["access_token", "token", "TOKEN", "bearer_token", "auth_token"]:
+        if hasattr(feeder, attr):
+            access_token = getattr(feeder, attr)
+            if access_token:
+                break
+
+    if client_id and access_token:
+        return {
+            "Content-Type": "application/json",
+            "client_id": client_id,
+            "access_token": access_token,
+        }
+
+    return None
+
+
+def montar_headers_por_feeder():
+    """
+    Fallback para o mesmo padrão do Bot Monitoramento Debêntures:
+    X:\\Solutions_Team\\anbima_feeder\\services
+    Anbima_feeder()
+    feeder.authenticate()
+    """
+
+    if not CAMINHO_SERVICES_ANBIMA.exists():
+        raise RuntimeError(
+            "Não encontrei o JSON de credencial e também não encontrei o feeder:\\n"
+            f"{CAMINHO_SERVICES_ANBIMA}"
+        )
+
+    if str(CAMINHO_SERVICES_ANBIMA) not in sys.path:
+        sys.path.append(str(CAMINHO_SERVICES_ANBIMA))
+
+    from anbima_feeder import Anbima_feeder
+
+    print("Credencial JSON não encontrada. Tentando autenticar via Anbima_feeder...")
+    feeder = Anbima_feeder()
+    feeder.authenticate()
+
+    headers = extrair_headers_do_feeder(feeder)
+
+    if headers:
+        print("Headers extraídos do Anbima_feeder com sucesso.")
+        return headers
+
+    # Caso comum do seu feeder:
+    # ele expõe client_id/client_secret, mas não expõe access_token.
+    # Então geramos o access_token aqui usando OAuth.
+    client_id = getattr(feeder, "client_id", None)
+    client_secret = getattr(feeder, "client_secret", None)
+
+    if client_id and client_secret:
+        print("Anbima_feeder expôs client_id/client_secret. Gerando access_token via OAuth2...")
+        access_token = gerar_token_oauth(client_id, client_secret)
+
+        return {
+            "Content-Type": "application/json",
+            "client_id": client_id,
+            "access_token": access_token,
+        }
+
+    attrs = []
+    try:
+        attrs = sorted([a for a in dir(feeder) if not a.startswith("__")])
+    except Exception:
+        pass
+
+    raise RuntimeError(
+        "Autentiquei via Anbima_feeder, mas não consegui extrair client_id/client_secret/access_token para "
+        "chamar endpoints diretos de REUNE/FIDC/TPF.\\n\\n"
+        "Solução mais simples: crie o arquivo JSON em:\\n"
+        f"{ARQUIVO_CREDENCIAL}\\n\\n"
+        "Formato:\\n"
+        "{\\n"
+        '  "client_id": "SEU_CLIENT_ID",\\n'
+        '  "client_secret": "SEU_CLIENT_SECRET",\\n'
+        '  "ambiente": "producao"\\n'
+        "}\\n\\n"
+        f"Atributos encontrados no feeder:\\n{attrs}"
+    )
+
+
+def montar_headers():
+    """
+    Ordem de autenticação:
+    1. config/credencial_anbima.json
+    2. variáveis de ambiente ANBIMA_CLIENT_ID / ANBIMA_CLIENT_SECRET
+    3. fallback via Anbima_feeder, igual ao Bot Monitoramento Debêntures
+    """
+
+    cred = carregar_credenciais_json()
+
+    client_id = (
+        cred.get("client_id")
+        or cred.get("CLIENT_ID")
+        or cred.get("anbima_client_id")
+        or ""
+    )
+
+    client_secret = (
+        cred.get("client_secret")
+        or cred.get("CLIENT_SECRET")
+        or cred.get("anbima_client_secret")
+        or ""
+    )
+
+    ambiente_json = cred.get("ambiente") or cred.get("AMBIENTE")
+    if ambiente_json:
+        global AMBIENTE
+        AMBIENTE = str(ambiente_json).lower().strip()
+
+    import os
+
+    if not client_id:
+        client_id = os.getenv("ANBIMA_CLIENT_ID", "")
+    if not client_secret:
+        client_secret = os.getenv("ANBIMA_CLIENT_SECRET", "")
+
+    if client_id and client_secret:
+        print("Gerando access_token via OAuth2...")
+        access_token = gerar_token_oauth(client_id, client_secret)
+
+        return {
+            "Content-Type": "application/json",
+            "client_id": client_id,
+            "access_token": access_token,
+        }
+
+    return montar_headers_por_feeder()
+
+
+# =============================================================================
+# REQUESTS
+# =============================================================================
+
+def get_anbima(endpoint, headers, params=None):
+    url = f"{get_base_url()}{endpoint}"
+
+    response = requests.get(
+        url,
+        headers=headers,
+        params=params or {},
+        timeout=120,
+    )
+
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Erro GET ANBIMA\n"
+            f"URL: {response.url}\n"
+            f"Status: {response.status_code}\n"
+            f"Resposta: {response.text[:2000]}"
+        )
+
+    try:
+        return response.json()
+    except Exception:
+        return response.text
+
+
+def tentar_endpoint_com_data(endpoint, headers, data_ref=None, params_extra=None, usa_data=True):
+    params = params_extra.copy() if params_extra else {}
+
+    if usa_data and data_ref:
+        params["data"] = data_ref
+
+    try:
+        retorno = get_anbima(endpoint, headers, params=params)
+        return converter_retorno_para_dataframe(retorno), "com_data" if data_ref else "sem_data", ""
+    except Exception as e1:
+        # Alguns endpoints não aceitam data, ou podem ter comportamento específico.
+        # Tenta sem data como fallback.
+        if usa_data and data_ref:
+            try:
+                params_sem_data = params_extra.copy() if params_extra else {}
+                retorno = get_anbima(endpoint, headers, params=params_sem_data)
+                return converter_retorno_para_dataframe(retorno), "fallback_sem_data", ""
+            except Exception as e2:
+                return pd.DataFrame(), "erro", f"com_data: {e1} | sem_data: {e2}"
+
+        return pd.DataFrame(), "erro", str(e1)
+
+
+# =============================================================================
+# CONSULTA PREÇOS
+# =============================================================================
+
+def consultar_precos_anbima(headers):
+    bases = []
+    logs = []
+    datas = gerar_datas_uteis_decrescente(QTD_DIAS_UTEIS_BUSCA)
+
+    print_bloco("CONSULTANDO ENDPOINTS DE PREÇO ANBIMA")
+
+    for spec in ENDPOINTS_PRECOS:
+        nome = spec["nome"]
+        endpoint = spec["endpoint"]
+
+        print("")
+        print(f"Endpoint: {nome} | {endpoint}")
+
+        achou = False
+
+        for data_ref in datas:
+            status = "OK"
+            erro = ""
+            modo = ""
+            qtd_linhas = 0
+            qtd_colunas = 0
+
+            try:
+                print(f"  Testando {data_ref}...", end=" ")
+
+                df, modo, erro = tentar_endpoint_com_data(
+                    endpoint=endpoint,
+                    headers=headers,
+                    data_ref=data_ref,
+                    params_extra=None,
+                    usa_data=spec.get("usa_data", True),
+                )
+
+                if not erro and not df.empty:
+                    status = "OK"
+                    qtd_linhas = len(df)
+                    qtd_colunas = len(df.columns)
+
+                    df["origem_endpoint"] = nome
+                    df["endpoint"] = endpoint
+                    df["data_ref_consulta"] = data_ref
+                    df["classe_forcada"] = spec["classe_forcada"]
+                    df["asset_class_forcado"] = spec["asset_class"]
+                    df["asset_subclass_forcado"] = spec["asset_subclass"]
+                    df["instrument_type_forcado"] = spec["instrument_type"]
+                    df["fonte"] = "ANBIMA_API"
+                    df["data_carga"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+                    bases.append(df)
+                    achou = True
+
+                    print(f"OK | Linhas: {qtd_linhas} | Modo: {modo}")
+
+                    logs.append({
+                        "tipo": "precos",
+                        "origem_endpoint": nome,
+                        "endpoint": endpoint,
+                        "data_ref": data_ref,
+                        "status": status,
+                        "modo": modo,
+                        "qtd_linhas": qtd_linhas,
+                        "qtd_colunas": qtd_colunas,
+                        "erro": erro,
+                        "data_processamento": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    })
+
+                    if PEGAR_SOMENTE_DATA_MAIS_RECENTE_COM_RETORNO:
+                        break
+
+                else:
+                    status = "SEM_RETORNO" if not erro else "ERRO"
+                    print(f"{status} | {erro[:200] if erro else ''}")
+
+                    logs.append({
+                        "tipo": "precos",
+                        "origem_endpoint": nome,
+                        "endpoint": endpoint,
+                        "data_ref": data_ref,
+                        "status": status,
+                        "modo": modo,
+                        "qtd_linhas": qtd_linhas,
+                        "qtd_colunas": qtd_colunas,
+                        "erro": erro,
+                        "data_processamento": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    })
+
+            except Exception as e:
+                status = "ERRO"
+                erro = str(e)
+
+                print(f"ERRO | {erro[:200]}")
+
+                logs.append({
+                    "tipo": "precos",
+                    "origem_endpoint": nome,
+                    "endpoint": endpoint,
+                    "data_ref": data_ref,
+                    "status": status,
+                    "modo": modo,
+                    "qtd_linhas": qtd_linhas,
+                    "qtd_colunas": qtd_colunas,
+                    "erro": erro,
+                    "data_processamento": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                })
+
+            time.sleep(PAUSA_API)
+
+        if not achou:
+            print(f"  Nenhum retorno encontrado para {nome}.")
+
+    df_bruto = pd.concat(bases, ignore_index=True, sort=False) if bases else pd.DataFrame()
+    df_log = pd.DataFrame(logs)
+
+    return df_bruto, df_log
+
+
+# =============================================================================
+# REUNE PARA ISIN
+# =============================================================================
+
+def extrair_depara_reune_previas(retorno, instrumento, data_ref):
+    """
+    A estrutura documentada é algo como:
+    [
+      {
+        data_referencia,
+        instrumento_financeiro,
+        faixa_horario,
+        informacoes_previa: [
+          {
+            detalhes_ativo: {
+                codigo,
+                codigo_bvmf,
+                codigo_isin
+            },
+            totais_ativo: {...},
+            subtotais_ativo: [...]
+          }
+        ]
+      }
+    ]
+    """
+
+    linhas = []
+
+    if retorno is None:
+        return pd.DataFrame()
+
+    registros = retorno if isinstance(retorno, list) else [retorno]
+
+    for reg in registros:
+        if not isinstance(reg, dict):
+            continue
+
+        data_referencia = reg.get("data_referencia", data_ref)
+        instrumento_financeiro = reg.get("instrumento_financeiro", instrumento)
+        faixa_horario = reg.get("faixa_horario")
+
+        infos = reg.get("informacoes_previa", [])
+
+        if isinstance(infos, dict):
+            infos = [infos]
+
+        for item in infos:
+            if not isinstance(item, dict):
+                continue
+
+            detalhes = item.get("detalhes_ativo", {})
+            totais = item.get("totais_ativo", {})
+
+            if not isinstance(detalhes, dict):
+                detalhes = {}
+            if not isinstance(totais, dict):
+                totais = {}
+
+            linhas.append({
+                "origem_isin": "REUNE_PREVIAS",
+                "instrumento": instrumento,
+                "data_ref": data_ref,
+                "data_referencia": data_referencia,
+                "instrumento_financeiro": instrumento_financeiro,
+                "faixa_horario": faixa_horario,
+                "codigo_ativo_reune": detalhes.get("codigo"),
+                "codigo_bvmf_reune": detalhes.get("codigo_bvmf"),
+                "codigo_isin_reune": detalhes.get("codigo_isin"),
+                "preco_unitario_maximo": totais.get("preco_unitario_maximo"),
+                "faixa_volume_negociacoes": totais.get("faixa_volume_negociacoes"),
+            })
+
+    return pd.DataFrame(linhas)
+
+
+def consultar_reune_previas(headers):
+    if not USAR_REUNE_PREVIAS:
+        return pd.DataFrame(), pd.DataFrame()
+
+    bases = []
+    logs = []
+    datas = gerar_datas_uteis_decrescente(QTD_DIAS_UTEIS_BUSCA)
+
+    print_bloco("CONSULTANDO REUNE PRÉVIAS PARA ISIN")
+
+    endpoint = "/feed/precos-indices/v1/reune/previas-do-reune"
+
+    for instrumento in INSTRUMENTOS_REUNE:
+        print("")
+        print(f"REUNE prévias | instrumento={instrumento}")
+
+        achou = False
+
+        for data_ref in datas:
+            status = "OK"
+            erro = ""
+            qtd_linhas = 0
+
+            try:
+                print(f"  Testando {data_ref}...", end=" ")
+
+                retorno = get_anbima(
+                    endpoint=endpoint,
+                    headers=headers,
+                    params={
+                        "data": data_ref,
+                        "instrumento": instrumento,
+                    },
+                )
+
+                df = extrair_depara_reune_previas(retorno, instrumento, data_ref)
+
+                if df.empty:
+                    status = "SEM_RETORNO"
+                    print(status)
+                else:
+                    status = "OK"
+                    qtd_linhas = len(df)
+                    bases.append(df)
+                    achou = True
+                    print(f"OK | Linhas: {qtd_linhas}")
+
+                    logs.append({
+                        "tipo": "reune_previas",
+                        "instrumento": instrumento,
+                        "data_ref": data_ref,
+                        "status": status,
+                        "qtd_linhas": qtd_linhas,
+                        "erro": erro,
+                        "data_processamento": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    })
+
+                    if PEGAR_SOMENTE_DATA_MAIS_RECENTE_COM_RETORNO:
+                        break
+
+            except Exception as e:
+                status = "ERRO"
+                erro = str(e)
+                print(f"ERRO | {erro[:200]}")
+
+            logs.append({
+                "tipo": "reune_previas",
+                "instrumento": instrumento,
+                "data_ref": data_ref,
+                "status": status,
+                "qtd_linhas": qtd_linhas,
+                "erro": erro,
+                "data_processamento": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            })
+
+            time.sleep(PAUSA_API)
+
+        if not achou:
+            print(f"  Nenhum retorno REUNE prévias para {instrumento}.")
+
+    df_reune = pd.concat(bases, ignore_index=True, sort=False) if bases else pd.DataFrame()
+    df_log = pd.DataFrame(logs)
+
+    return df_reune, df_log
+
+
+def consultar_reune_negociacoes(headers):
+    if not USAR_REUNE_NEGOCIACOES:
+        return pd.DataFrame(), pd.DataFrame()
+
+    endpoint = "/feed/precos-indices/v1/reune/negociacoes"
+
+    print_bloco("CONSULTANDO REUNE NEGOCIAÇÕES PARA ISIN")
+
+    logs = []
+    bases = []
+
+    try:
+        retorno = get_anbima(endpoint=endpoint, headers=headers, params=None)
+        df = converter_retorno_para_dataframe(retorno)
+
+        if not df.empty:
+            df["origem_isin"] = "REUNE_NEGOCIACOES"
+            bases.append(df)
+            status = "OK"
+            qtd = len(df)
+        else:
+            status = "SEM_RETORNO"
+            qtd = 0
+
+        print(f"REUNE negociações: {status} | Linhas: {qtd}")
+
+        logs.append({
+            "tipo": "reune_negociacoes",
+            "endpoint": endpoint,
+            "status": status,
+            "qtd_linhas": qtd,
+            "erro": "",
+            "data_processamento": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        })
+
+    except Exception as e:
+        erro = str(e)
+        print(f"REUNE negociações: ERRO | {erro[:300]}")
+
+        logs.append({
+            "tipo": "reune_negociacoes",
+            "endpoint": endpoint,
+            "status": "ERRO",
+            "qtd_linhas": 0,
+            "erro": erro,
+            "data_processamento": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        })
+
+    df_neg = pd.concat(bases, ignore_index=True, sort=False) if bases else pd.DataFrame()
+    df_log = pd.DataFrame(logs)
+
+    return df_neg, df_log
+
+
+
+# =============================================================================
+# ÍNDICES PARA ENRIQUECER ISIN
+# =============================================================================
+
+def consultar_indices_isin(headers):
+    """
+    Consulta carteiras teóricas IDA / IDA LIQ, que trazem:
+    - codigo_titulo
+    - codigo_isin_titulo
+
+    Essas APIs não cobrem todo o universo de debêntures, mas ajudam bastante
+    para ativos que estão ou estiveram nas carteiras de índices.
+    """
+
+    bases = []
+    logs = []
+
+    print_bloco("CONSULTANDO ÍNDICES IDA / IDA LIQ PARA ISIN")
+
+    for spec in ENDPOINTS_INDICES_ISIN:
+        nome = spec["nome"]
+        endpoint = spec["endpoint"]
+
+        status = "OK"
+        erro = ""
+        qtd_linhas = 0
+        qtd_colunas = 0
+
+        try:
+            print(f"Endpoint índice: {nome}...", end=" ")
+
+            retorno = get_anbima(endpoint=endpoint, headers=headers, params=None)
+            df = converter_retorno_para_dataframe(retorno)
+
+            if df.empty:
+                status = "SEM_RETORNO"
+                print(status)
+            else:
+                status = "OK"
+                qtd_linhas = len(df)
+                qtd_colunas = len(df.columns)
+
+                df["origem_isin"] = spec["fonte_isin"]
+                df["endpoint"] = endpoint
+                df["nome_endpoint"] = nome
+                bases.append(df)
+
+                print(f"OK | Linhas: {qtd_linhas}")
+
+        except Exception as e:
+            status = "ERRO"
+            erro = str(e)
+            print(f"ERRO | {erro[:250]}")
+
+        logs.append({
+            "tipo": "indices_isin",
+            "origem_endpoint": nome,
+            "endpoint": endpoint,
+            "data_ref": None,
+            "status": status,
+            "modo": "sem_data",
+            "qtd_linhas": qtd_linhas,
+            "qtd_colunas": qtd_colunas,
+            "erro": erro,
+            "data_processamento": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        })
+
+        time.sleep(PAUSA_API)
+
+    df_indices = pd.concat(bases, ignore_index=True, sort=False) if bases else pd.DataFrame()
+    df_log = pd.DataFrame(logs)
+
+    return df_indices, df_log
+
+
+# =============================================================================
+# ISIN / DE-PARA
+# =============================================================================
+
+def parece_isin(valor):
+    if pd.isna(valor):
+        return False
+
+    texto = str(valor).strip().upper()
+    texto = texto.replace(".", "").replace("-", "").replace("/", "").replace(" ", "")
+
+    return len(texto) == 12 and texto.startswith("BR") and texto.isalnum()
+
+
+def limpar_isin(valor):
+    if pd.isna(valor):
+        return pd.NA
+
+    texto = str(valor).strip().upper()
+    texto = texto.replace(".", "").replace("-", "").replace("/", "").replace(" ", "")
+
+    if texto in ["", "NAN", "NONE", "<NA>", "NULL", "NAT"]:
+        return pd.NA
+
+    if parece_isin(texto):
+        return texto
+
+    return pd.NA
+
+
+def normalizar_codigo_match(valor):
+    if pd.isna(valor):
+        return pd.NA
+
+    texto = str(valor).strip().upper()
+    texto = texto.replace(" ", "")
+    texto = texto.replace("-", "")
+    texto = texto.replace("/", "")
+    texto = texto.replace(".", "")
+    texto = texto.replace("_", "")
+
+    if texto in ["", "NAN", "NONE", "<NA>", "NULL", "NAT"]:
+        return pd.NA
+
+    return texto
+
+
+def normalizar_nome_match(valor):
+    if pd.isna(valor):
+        return pd.NA
+
+    texto = normalizar_texto(valor)
+
+    if texto in ["", "NAN", "NONE", "<NA>", "NULL", "NAT"]:
+        return pd.NA
+
+    return texto
+
+
+def montar_depara_reune(df_reune_previas, df_reune_negociacoes):
+    bases = []
+
+    if not df_reune_previas.empty:
+        df = df_reune_previas.copy()
+        df["codigo_ativo_depara"] = df["codigo_ativo_reune"].apply(normalizar_codigo_match)
+        df["codigo_bvmf_depara"] = df["codigo_bvmf_reune"].apply(normalizar_codigo_match)
+        df["isin_depara"] = df["codigo_isin_reune"].apply(limpar_isin)
+        df["fonte_isin"] = "REUNE_PREVIAS"
+        df["data_fonte_isin"] = df["data_ref"]
+        df["instrumento_fonte_isin"] = df["instrumento"]
+        bases.append(df[[
+            "codigo_ativo_depara",
+            "codigo_bvmf_depara",
+            "isin_depara",
+            "fonte_isin",
+            "data_fonte_isin",
+            "instrumento_fonte_isin",
+        ]])
+
+    if not df_reune_negociacoes.empty:
+        df = df_reune_negociacoes.copy()
+
+        col_codigo = encontrar_coluna(df, ["codigo_ativo", "codigo", "ticker", "ativo", "codigo_b3"])
+        col_isin = encontrar_coluna(df, ["isin", "codigo_isin", "cod_isin"])
+        col_tipo = encontrar_coluna(df, ["tipo_ativo", "instrumento", "instrumento_financeiro"])
+
+        if col_codigo and col_isin:
+            tmp = pd.DataFrame()
+            tmp["codigo_ativo_depara"] = df[col_codigo].apply(normalizar_codigo_match)
+            tmp["codigo_bvmf_depara"] = pd.NA
+            tmp["isin_depara"] = df[col_isin].apply(limpar_isin)
+            tmp["fonte_isin"] = "REUNE_NEGOCIACOES"
+            tmp["data_fonte_isin"] = datetime.now().strftime("%Y-%m-%d")
+            tmp["instrumento_fonte_isin"] = df[col_tipo] if col_tipo else pd.NA
+            bases.append(tmp)
+
+    if not bases:
+        return pd.DataFrame()
+
+    depara = pd.concat(bases, ignore_index=True, sort=False)
+    depara = depara[depara["isin_depara"].notna()].copy()
+
+    depara = depara[
+        depara["codigo_ativo_depara"].notna()
+        | depara["codigo_bvmf_depara"].notna()
+    ].copy()
+
+    depara = depara.drop_duplicates()
+
+    return depara
+
+
+def ler_arquivo_isin(caminho):
+    bases = []
+
+    try:
+        if not caminho.exists():
+            return pd.DataFrame()
+
+        if caminho.suffix.lower() in [".xlsx", ".xlsm", ".xls"]:
+            xls = pd.ExcelFile(caminho)
+
+            for aba in xls.sheet_names:
+                try:
+                    df = pd.read_excel(caminho, sheet_name=aba)
+                    df["arquivo_origem_isin"] = caminho.name
+                    df["aba_origem_isin"] = aba
+                    bases.append(df)
+                except Exception:
+                    pass
+
+        elif caminho.suffix.lower() == ".csv":
+            for sep in [";", ",", "\t"]:
+                try:
+                    df = pd.read_csv(caminho, sep=sep, encoding="utf-8")
+                    df["arquivo_origem_isin"] = caminho.name
+                    df["aba_origem_isin"] = "CSV"
+                    bases.append(df)
+                    break
+                except Exception:
+                    pass
+
+            if not bases:
+                df = pd.read_csv(caminho, sep=";", encoding="latin1")
+                df["arquivo_origem_isin"] = caminho.name
+                df["aba_origem_isin"] = "CSV"
+                bases.append(df)
+
+    except Exception as e:
+        print(f"  Aviso: erro lendo base ISIN {caminho}: {e}")
+
+    if bases:
+        return pd.concat(bases, ignore_index=True, sort=False)
+
+    return pd.DataFrame()
+
+
+def localizar_arquivos_isin():
+    arquivos = []
+
+    for arq in ARQUIVOS_ISIN_FIXOS:
+        if arq.exists():
+            arquivos.append(arq)
+
+    if PASTA_BASES_ISIN.exists():
+        arquivos += list(PASTA_BASES_ISIN.glob("*.xlsx"))
+        arquivos += list(PASTA_BASES_ISIN.glob("*.xlsm"))
+        arquivos += list(PASTA_BASES_ISIN.glob("*.xls"))
+        arquivos += list(PASTA_BASES_ISIN.glob("*.csv"))
+    else:
+        PASTA_BASES_ISIN.mkdir(parents=True, exist_ok=True)
+
+    vistos = set()
+    saida = []
+
+    for arq in arquivos:
+        chave = str(arq).lower()
+
+        if chave not in vistos:
+            vistos.add(chave)
+            saida.append(arq)
+
+    return saida
+
+
+def montar_depara_isin_externo():
+    arquivos = localizar_arquivos_isin()
+
+    if not arquivos:
+        print("Nenhuma base externa de ISIN encontrada.")
+        return pd.DataFrame()
+
+    bases = []
+
+    print("")
+    print("Lendo bases externas de ISIN:")
+
+    for arq in arquivos:
+        print(f" - {arq}")
+        df = ler_arquivo_isin(arq)
+
+        if not df.empty:
+            bases.append(df)
+
+    if not bases:
+        return pd.DataFrame()
+
+    bruto = pd.concat(bases, ignore_index=True, sort=False)
+    bruto.columns = [normalizar_nome_coluna(c) for c in bruto.columns]
+
+    col_isin = encontrar_coluna(bruto, [
+        "isin",
+        "codigo_isin",
+        "cod_isin",
+        "isin_ativo",
+        "codigoisin",
+        "isin_code",
+    ])
+
+    col_codigo = encontrar_coluna(bruto, [
+        "codigo_ativo",
+        "ticker",
+        "ativo",
+        "codigo",
+        "cod_ativo",
+        "codigo_negociacao",
+        "debenture",
+        "codigo_debenture",
+        "cod_debenture",
+        "nome_base",
+        "sec_attribute_ticker",
+        "sec_attribute_label",
+        "sec_attribute_symbol",
+    ])
+
+    col_nome = encontrar_coluna(bruto, [
+        "nome_ativo",
+        "nome",
+        "descricao",
+        "descricao_ativo",
+        "emissor",
+        "razao_social",
+        "sec_attribute_name",
+    ])
+
+    if col_isin is None:
+        print("Bases externas foram lidas, mas sem coluna de ISIN.")
+        return pd.DataFrame()
+
+    depara = pd.DataFrame()
+    depara["isin_depara"] = bruto[col_isin].apply(limpar_isin)
+
+    if col_codigo:
+        depara["codigo_ativo_depara"] = bruto[col_codigo].apply(normalizar_codigo_match)
+    else:
+        depara["codigo_ativo_depara"] = pd.NA
+
+    if col_nome:
+        depara["nome_ativo_depara"] = bruto[col_nome].apply(normalizar_nome_match)
+    else:
+        depara["nome_ativo_depara"] = pd.NA
+
+    depara["fonte_isin"] = bruto.get("arquivo_origem_isin", "BASE_EXTERNA")
+    depara["data_fonte_isin"] = datetime.now().strftime("%Y-%m-%d")
+    depara["instrumento_fonte_isin"] = "BASE_EXTERNA"
+
+    depara = depara[depara["isin_depara"].notna()].copy()
+
+    depara = depara[
+        depara["codigo_ativo_depara"].notna()
+        | depara["nome_ativo_depara"].notna()
+    ].copy()
+
+    depara = depara.drop_duplicates()
+
+    return depara
+
+
+
+def montar_depara_indices(df_indices):
+    """
+    Monta de-para de ISIN a partir de IDA / IDA LIQ.
+    Campos esperados pela documentação:
+    - codigo_titulo
+    - codigo_isin_titulo
+    """
+
+    if df_indices.empty:
+        return pd.DataFrame()
+
+    df = df_indices.copy()
+    df.columns = [normalizar_nome_coluna(c) for c in df.columns]
+
+    col_codigo = encontrar_coluna(df, [
+        "codigo_titulo",
+        "codigo_ativo",
+        "codigo",
+        "ticker",
+        "ativo",
+    ])
+
+    col_isin = encontrar_coluna(df, [
+        "codigo_isin_titulo",
+        "codigo_isin",
+        "isin",
+        "cod_isin",
+    ])
+
+    col_emissor = encontrar_coluna(df, [
+        "emissor",
+        "nome_emissor",
+    ])
+
+    col_origem = encontrar_coluna(df, [
+        "origem_isin",
+        "nome_endpoint",
+    ])
+
+    if not col_codigo or not col_isin:
+        return pd.DataFrame()
+
+    depara = pd.DataFrame()
+    depara["codigo_ativo_depara"] = df[col_codigo].apply(normalizar_codigo_match)
+    depara["codigo_bvmf_depara"] = pd.NA
+    depara["isin_depara"] = df[col_isin].apply(limpar_isin)
+    depara["nome_ativo_depara"] = df[col_emissor].apply(normalizar_nome_match) if col_emissor else pd.NA
+    depara["fonte_isin"] = df[col_origem] if col_origem else "INDICES_IDA_IDA_LIQ"
+    depara["data_fonte_isin"] = datetime.now().strftime("%Y-%m-%d")
+    depara["instrumento_fonte_isin"] = "DEBENTURE_INDICE"
+
+    depara = depara[depara["isin_depara"].notna()].copy()
+    depara = depara[depara["codigo_ativo_depara"].notna()].copy()
+    depara = depara.drop_duplicates()
+
+    return depara
+
+
+def combinar_deparas_isin(df_reune_previas, df_reune_negociacoes, df_indices=None):
+    deparas = []
+
+    depara_reune = montar_depara_reune(df_reune_previas, df_reune_negociacoes)
+    if not depara_reune.empty:
+        deparas.append(depara_reune)
+
+    if df_indices is not None and not df_indices.empty:
+        depara_indices = montar_depara_indices(df_indices)
+        if not depara_indices.empty:
+            deparas.append(depara_indices)
+
+    depara_ext = montar_depara_isin_externo()
+    if not depara_ext.empty:
+        deparas.append(depara_ext)
+
+    if not deparas:
+        return pd.DataFrame()
+
+    depara = pd.concat(deparas, ignore_index=True, sort=False)
+
+    # Preferência por REUNE antes de base externa
+    prioridade = {
+        "REUNE_PREVIAS": 1,
+        "REUNE_NEGOCIACOES": 2,
+        "IDA_CARTEIRA_TEORICA_INDICES_MAIS": 3,
+        "IDA_CARTEIRA_TEORICA_INDICES": 4,
+        "IDA_LIQ_PREVIA": 5,
+        "IDA_LIQ_CARTEIRA": 6,
+        "IDA_LIQ_PREVIA_INDICES_MAIS": 7,
+        "IDA_LIQ_CARTEIRA_INDICES_MAIS": 8,
+    }
+
+    depara["prioridade"] = depara["fonte_isin"].map(prioridade).fillna(9)
+
+    depara = depara.sort_values(["prioridade", "data_fonte_isin"], ascending=[True, False])
+    depara = depara.drop_duplicates(
+        subset=["codigo_ativo_depara", "isin_depara"],
+        keep="first",
+    )
+
+    return depara
+
+
+# =============================================================================
+# NORMALIZAÇÃO DA BASE PRINCIPAL
+# =============================================================================
+
+CAMPOS = {
+    "codigo_ativo": [
+        "codigo_ativo",
+        "codigo_b3",
+        "codigo",
+        "ativo",
+        "ticker",
+        "codigo_negociacao",
+        "cod_ativo",
+        "cd_ativo",
+        "debenture",
+        "codigo_debenture",
+        "cod_debenture",
+        "codigo_selic",
+        "tipo_titulo",
+    ],
+    "isin": [
+        "codigo_isin",
+        "isin",
+        "cod_isin",
+        "isin_ativo",
+    ],
+    "nome": [
+        "nome",
+        "nome_ativo",
+        "descricao",
+        "descricao_ativo",
+        "instrumento",
+        "titulo",
+        "expressao",
+        "tipo_titulo",
+        "nome_fundo",
+        "razao_social",
+        "serie",
+    ],
+    "emissor": [
+        "emissor",
+        "nome_emissor",
+        "empresa",
+        "nome_empresa",
+        "razao_social_emissor",
+        "emissor_anbima",
+    ],
+    "data_referencia": [
+        "data_referencia",
+        "data_ref",
+        "dt_referencia",
+        "data",
+        "dt_data",
+        "data_base",
+        "referencia",
+        "data_ref_consulta",
+    ],
+    "data_vencimento": [
+        "data_vencimento",
+        "dt_vencimento",
+        "vencimento",
+        "data_maturidade",
+        "maturidade",
+    ],
+    "data_emissao": [
+        "data_emissao",
+        "dt_emissao",
+        "emissao",
+        "data_base",
+    ],
+    "indexador": [
+        "indexador",
+        "grupo",
+        "indice",
+        "remuneracao",
+        "tipo_remuneracao",
+        "indexador_anbima",
+        "taxa_referencia",
+        "expressao",
+    ],
+    "percent_index": [
+        "percentual_taxa",
+        "percentual",
+        "percent_index",
+        "percentual_indexador",
+        "percentual_indice",
+    ],
+    "taxa_compra": [
+        "taxa_compra",
+        "tx_compra",
+    ],
+    "taxa_venda": [
+        "taxa_venda",
+        "tx_venda",
+    ],
+    "taxa_indicativa": [
+        "taxa_indicativa",
+        "taxa",
+        "taxa_aa",
+        "tx_indicativa",
+        "indicativa",
+        "spread",
+    ],
+    "pu": [
+        "pu",
+        "preco_unitario",
+        "preco",
+        "preco_indicativo",
+        "pu_indicativo",
+    ],
+    "duration": [
+        "duration",
+        "duration_anos",
+        "duration_anbima",
+        "duracao",
+        "duracao_anos",
+        "prazo_medio",
+    ],
+    "quantidade": [
+        "quantidade",
+        "qtd",
+        "qtde",
+        "volume",
+        "volume_negociado",
+    ],
+    "classe": [
+        "classe",
+        "classe_ativo",
+        "tipo_ativo",
+        "tipo",
+        "tipo_instrumento",
+        "categoria",
+        "classe_anbima",
+        "produto",
+        "familia",
+        "classe_forcada",
+        "tipo_titulo",
+    ],
+    "subclasse": [
+        "subclasse",
+        "sub_classe",
+        "subtipo",
+        "sub_tipo",
+        "segmento",
+        "tipo_remuneracao",
+        "expressao",
+    ],
+}
+
+
+def detectar_campos(df):
+    return {
+        campo: encontrar_coluna(df, candidatos)
+        for campo, candidatos in CAMPOS.items()
+    }
+
+
+def pegar_col_texto(df, campos, campo):
+    col = campos.get(campo)
+
+    if col:
+        return df[col].astype(str).str.strip()
+
+    return pd.Series([pd.NA] * len(df), index=df.index)
+
+
+def pegar_col_numero(df, campos, campo):
+    col = campos.get(campo)
+
+    if col:
+        return df[col].apply(converter_numero)
+
+    return pd.Series([pd.NA] * len(df), index=df.index)
+
+
+def pegar_col_data(df, campos, campo):
+    col = campos.get(campo)
+
+    if col:
+        return pd.to_datetime(df[col], errors="coerce").dt.date
+
+    return pd.Series([pd.NaT] * len(df), index=df.index)
+
+
+def montar_symbol(row):
+    codigo = row.get("codigo_ativo")
+    isin = row.get("isin")
+    tipo = row.get("instrument_type")
+
+    codigo = "" if pd.isna(codigo) else str(codigo).strip().upper()
+    isin = "" if pd.isna(isin) else str(isin).strip().upper()
+    tipo = "" if pd.isna(tipo) else str(tipo).strip().upper()
+
+    if valor_valido(isin):
+        if "GOVERNMENT" in tipo:
+            return f"BRGV:{isin}"
+        if "FIDC" in tipo:
+            return f"BRFI:{isin}"
+        if "CORPORATE" in tipo or "BOND" in tipo or "CRI" in tipo or "CRA" in tipo:
+            return f"BRFE:{isin}"
+        return f"BRXX:{isin}"
+
+    if valor_valido(codigo):
+        if "GOVERNMENT" in tipo:
+            return f"BRGV:{codigo}"
+        if "FIDC" in tipo:
+            return f"BRFI:{codigo}"
+        if "CORPORATE" in tipo or "BOND" in tipo or "CRI" in tipo or "CRA" in tipo:
+            return f"BRFE:{codigo}"
+        return f"BRXX:{codigo}"
+
+    return pd.NA
+
+
+def montar_base_normalizada(df_bruto):
+    if df_bruto.empty:
+        return pd.DataFrame()
+
+    df = df_bruto.copy()
+    campos = detectar_campos(df)
+
+    base = pd.DataFrame(index=df.index)
+
+    base["origem_endpoint"] = df["origem_endpoint"] if "origem_endpoint" in df.columns else pd.NA
+    base["data_ref_consulta"] = df["data_ref_consulta"] if "data_ref_consulta" in df.columns else pd.NA
+
+    base["codigo_ativo"] = pegar_col_texto(df, campos, "codigo_ativo").astype(str).str.upper().str.strip()
+
+    base["isin"] = pegar_col_texto(df, campos, "isin").apply(limpar_isin)
+
+    # Se qualquer coluna contiver "isin", tenta capturar.
+    for col in df.columns:
+        col_norm = normalizar_nome_coluna(col)
+
+        if "isin" in col_norm:
+            isin_aux = df[col].apply(limpar_isin)
+            base["isin"] = base["isin"].where(base["isin"].notna(), isin_aux)
+
+    codigo_parece_isin = base["codigo_ativo"].apply(parece_isin)
+    base.loc[base["isin"].isna() & codigo_parece_isin, "isin"] = base.loc[
+        base["isin"].isna() & codigo_parece_isin,
+        "codigo_ativo"
+    ]
+
+    base["nome_ativo"] = pegar_col_texto(df, campos, "nome")
+    base["emissor"] = pegar_col_texto(df, campos, "emissor").astype(str).str.upper().str.strip()
+
+    base["data_referencia"] = pegar_col_data(df, campos, "data_referencia")
+    base["data_vencimento"] = pegar_col_data(df, campos, "data_vencimento")
+    base["data_emissao"] = pegar_col_data(df, campos, "data_emissao")
+
+    base["indexador"] = pegar_col_texto(df, campos, "indexador").astype(str).str.upper().str.strip()
+    base["percent_index"] = pegar_col_numero(df, campos, "percent_index")
+    base["taxa_compra"] = pegar_col_numero(df, campos, "taxa_compra")
+    base["taxa_venda"] = pegar_col_numero(df, campos, "taxa_venda")
+    base["taxa_indicativa"] = pegar_col_numero(df, campos, "taxa_indicativa")
+    base["pu"] = pegar_col_numero(df, campos, "pu")
+    base["duration"] = pegar_col_numero(df, campos, "duration")
+    base["quantidade"] = pegar_col_numero(df, campos, "quantidade")
+
+    base["classe_raw"] = pegar_col_texto(df, campos, "classe")
+    base["subclasse_raw"] = pegar_col_texto(df, campos, "subclasse")
+
+    base["classe_forcada"] = df["classe_forcada"] if "classe_forcada" in df.columns else pd.NA
+    base["asset_class"] = df["asset_class_forcado"] if "asset_class_forcado" in df.columns else pd.NA
+    base["asset_subclass"] = df["asset_subclass_forcado"] if "asset_subclass_forcado" in df.columns else pd.NA
+    base["instrument_type"] = df["instrument_type_forcado"] if "instrument_type_forcado" in df.columns else pd.NA
+
+    base["codigo_selic"] = df["codigo_selic"].astype(str).str.strip() if "codigo_selic" in df.columns else pd.NA
+
+    # Ajuste TPF: preservar o tipo_titulo como ticker, mas não perder codigo_selic.
+    mascara_tpf = base["origem_endpoint"].astype(str).str.contains("titulos_publicos", case=False, na=False)
+    if "tipo_titulo" in df.columns:
+        base.loc[mascara_tpf, "codigo_ativo"] = df.loc[mascara_tpf, "tipo_titulo"].astype(str).str.upper().str.strip()
+
+    # Limpeza
+    for col in ["codigo_ativo", "isin", "nome_ativo", "emissor", "indexador"]:
+        base[col] = base[col].replace(["", "NAN", "NONE", "<NA>", "NULL"], pd.NA)
+
+    base["nome_ativo"] = base["nome_ativo"].where(base["nome_ativo"].notna(), base["codigo_ativo"])
+
+    base["ticker"] = base["codigo_ativo"]
+    base["label"] = base["codigo_ativo"]
+    base["fonte_isin"] = pd.NA
+    base.loc[base["isin"].notna(), "fonte_isin"] = "ANBIMA_ENDPOINT_DIRETO"
+
+    return base
+
+
+
+def consolidar_colunas_duplicadas(df):
+    """
+    Após merges sucessivos, pode acontecer de o DataFrame ficar com colunas duplicadas,
+    por exemplo duas colunas chamadas fonte_isin.
+
+    Esta função consolida colunas duplicadas pegando o primeiro valor não nulo
+    da esquerda para a direita.
+    """
+
+    if df.empty:
+        return df
+
+    df = df.copy()
+
+    colunas = list(df.columns)
+    duplicadas = sorted(set([c for c in colunas if colunas.count(c) > 1]))
+
+    for col in duplicadas:
+        bloco = df.loc[:, df.columns == col]
+
+        if isinstance(bloco, pd.DataFrame):
+            serie = bloco.bfill(axis=1).iloc[:, 0]
+            df = df.drop(columns=[col])
+            df[col] = serie
+
+    return df
+
+def aplicar_match_isin(base, depara):
+    if base.empty or depara.empty:
+        return base
+
+    base = base.copy()
+
+    base["codigo_ativo_match"] = base["codigo_ativo"].apply(normalizar_codigo_match)
+    base["ticker_match"] = base["ticker"].apply(normalizar_codigo_match)
+    base["label_match"] = base["label"].apply(normalizar_codigo_match)
+    base["nome_ativo_match"] = base["nome_ativo"].apply(normalizar_nome_match)
+
+    depara_codigo = depara.copy()
+
+    # Match por codigo_ativo_depara
+    for col_depara in ["codigo_ativo_depara", "codigo_bvmf_depara"]:
+        if col_depara not in depara_codigo.columns:
+            continue
+
+        depara_aux = (
+            depara_codigo[depara_codigo[col_depara].notna()]
+            .sort_values(["prioridade", "data_fonte_isin"], ascending=[True, False])
+            .drop_duplicates(subset=[col_depara], keep="first")
+            [[col_depara, "isin_depara", "fonte_isin", "data_fonte_isin", "instrumento_fonte_isin"]]
+        )
+
+        for col_match in ["codigo_ativo_match", "ticker_match", "label_match"]:
+            base = base.merge(
+                depara_aux,
+                left_on=col_match,
+                right_on=col_depara,
+                how="left",
+            )
+
+            mask = base["isin"].isna() & base["isin_depara"].notna()
+
+            base.loc[mask, "isin"] = base.loc[mask, "isin_depara"]
+            base.loc[mask, "fonte_isin"] = (
+                base.loc[mask, "fonte_isin_y"].astype(str)
+                + " | "
+                + base.loc[mask, "data_fonte_isin"].astype(str)
+                + " | "
+                + base.loc[mask, "instrumento_fonte_isin"].astype(str)
+            )
+
+            base = base.drop(
+                columns=[
+                    col_depara,
+                    "isin_depara",
+                    "fonte_isin_y",
+                    "data_fonte_isin",
+                    "instrumento_fonte_isin",
+                ],
+                errors="ignore",
+            )
+
+            if "fonte_isin_x" in base.columns:
+                base = base.rename(columns={"fonte_isin_x": "fonte_isin"})
+
+    # Match por nome externo, se houver.
+    if "nome_ativo_depara" in depara.columns:
+        depara_nome = (
+            depara[depara["nome_ativo_depara"].notna()]
+            .sort_values(["prioridade", "data_fonte_isin"], ascending=[True, False])
+            .drop_duplicates(subset=["nome_ativo_depara"], keep="first")
+            [["nome_ativo_depara", "isin_depara", "fonte_isin", "data_fonte_isin", "instrumento_fonte_isin"]]
+        )
+
+        base = base.merge(
+            depara_nome,
+            left_on="nome_ativo_match",
+            right_on="nome_ativo_depara",
+            how="left",
+        )
+
+        mask = base["isin"].isna() & base["isin_depara"].notna()
+
+        base.loc[mask, "isin"] = base.loc[mask, "isin_depara"]
+        base.loc[mask, "fonte_isin"] = (
+            base.loc[mask, "fonte_isin_y"].astype(str)
+            + " | "
+            + base.loc[mask, "data_fonte_isin"].astype(str)
+            + " | "
+            + base.loc[mask, "instrumento_fonte_isin"].astype(str)
+        )
+
+        base = base.drop(
+            columns=[
+                "nome_ativo_depara",
+                "isin_depara",
+                "fonte_isin_y",
+                "data_fonte_isin",
+                "instrumento_fonte_isin",
+            ],
+            errors="ignore",
+        )
+
+        if "fonte_isin_x" in base.columns:
+            base = base.rename(columns={"fonte_isin_x": "fonte_isin"})
+
+    base = base.drop(
+        columns=[
+            "codigo_ativo_match",
+            "ticker_match",
+            "label_match",
+            "nome_ativo_match",
+        ],
+        errors="ignore",
+    )
+
+    base["symbol"] = base.apply(montar_symbol, axis=1)
+    base["sec_id"] = base["symbol"].apply(lambda x: f"sec_{md5_curto(x)}" if valor_valido(x) else pd.NA)
+
+    base = consolidar_colunas_duplicadas(base)
+
+    if "fonte_isin" not in base.columns:
+        base["fonte_isin"] = pd.NA
+
+    # Garante que fonte_isin seja Series única, não DataFrame.
+    if isinstance(base["fonte_isin"], pd.DataFrame):
+        base["fonte_isin"] = base["fonte_isin"].bfill(axis=1).iloc[:, 0]
+
+    base = base.drop_duplicates(
+        subset=["origem_endpoint", "symbol", "data_referencia"],
+        keep="last",
+    ).reset_index(drop=True)
+
+    return base
+
+
+# =============================================================================
+# FORMATO EVERYSK-LIKE
+# =============================================================================
+
+COLUNAS_DS = [
+    "port_name",
+    "port_date",
+    "port_base_currency",
+    "port_nlv",
+    "port_level",
+    "port_link_uid",
+
+    "sec_attribute_status",
+    "sec_attribute_id",
+    "sec_attribute_symbol",
+    "sec_attribute_quantity",
+    "sec_attribute_instrument_class",
+    "sec_attribute_ticker",
+    "sec_attribute_label",
+    "sec_attribute_name",
+    "sec_attribute_isin",
+    "sec_attribute_exchange",
+    "sec_attribute_currency",
+    "sec_attribute_fx_rate",
+    "sec_attribute_market_price",
+    "sec_attribute_market_value",
+    "sec_attribute_market_value_in_base",
+    "sec_attribute_instrument_type",
+    "sec_attribute_instrument_subtype",
+    "sec_attribute_asset_class",
+    "sec_attribute_asset_subclass",
+    "sec_attribute_error_type",
+    "sec_attribute_error_message",
+    "sec_attribute_maturity_date",
+    "sec_attribute_indexer",
+    "sec_attribute_percent_index",
+    "sec_attribute_rate",
+    "sec_attribute_taxa_compra",
+    "sec_attribute_taxa_venda",
+    "sec_attribute_coupon",
+    "sec_attribute_multiplier",
+    "sec_attribute_premium",
+    "sec_attribute_underlying",
+    "sec_attribute_series",
+    "sec_attribute_option_type",
+    "sec_attribute_strike",
+    "sec_attribute_issue_price",
+    "sec_attribute_issue_date",
+    "sec_attribute_issuer",
+    "sec_attribute_issuer_type",
+    "sec_attribute_cost_price",
+    "sec_attribute_unrealized_pl",
+    "sec_attribute_unrealized_pl_in_base",
+    "sec_attribute_book",
+    "sec_attribute_trader",
+    "sec_attribute_trade_id",
+    "sec_attribute_operation",
+    "sec_attribute_accounting",
+    "sec_attribute_warranty",
+    "sec_attribute_return_date",
+    "sec_attribute_settlement",
+    "sec_attribute_look_through_reference",
+
+    "sec_information_issuer_id",
+    "sec_information_issuer_nav",
+    "sec_information_corporate_governance_level_name",
+    "sec_information_market_classification",
+    "sec_information_foreign_investment",
+    "sec_information_market_cap",
+    "sec_information_tax_regime",
+    "sec_information_class",
+    "sec_information_suffix",
+    "sec_information_fund_of_funds",
+    "sec_information_pension",
+    "sec_information_private_credit",
+    "sec_information_target_market",
+    "sec_information_investor_type",
+    "sec_information_leverage",
+    "sec_information_statute",
+    "sec_information_adapted_icvm_175",
+    "sec_information_administrator_reference",
+    "sec_information_manager_reference",
+    "sec_information_share_class",
+    "sec_information_investment_entity",
+    "sec_information_administration_fee",
+    "sec_information_has_performance_fee",
+    "sec_information_anbima_classification",
+    "sec_information_anbima_category",
+    "sec_information_anbima_subcategory",
+    "sec_information_offering_type",
+    "sec_information_market_segment",
+    "sec_information_law_12431_indicator",
+
+    "sec_gross_exposure",
+    "sec_net_exposure",
+
+    "sec_anbima_origem_endpoint",
+    "sec_anbima_data_ref_consulta",
+    "sec_anbima_classe_raw",
+    "sec_anbima_subclasse_raw",
+    "sec_anbima_codigo_selic",
+    "sec_anbima_fonte_isin",
+
+    "port_id",
+    "port_tipo",
+    "port_cnpj",
+    "port_isin",
+    "port_adm",
+    "port_prazo_resgate",
+]
+
+COLUNAS_CL = [
+    "port_name",
+    "port_link_uid",
+    "sec_attribute_id",
+    "sec_attribute_symbol",
+    "sec_attribute_ticker",
+    "sec_attribute_label",
+    "sec_attribute_name",
+    "sec_attribute_isin",
+    "sec_attribute_asset_class",
+    "sec_attribute_asset_subclass",
+    "sec_attribute_instrument_class",
+    "sec_attribute_instrument_type",
+    "sec_attribute_instrument_subtype",
+    "sec_attribute_indexer",
+    "sec_attribute_percent_index",
+    "sec_attribute_rate",
+    "sec_attribute_taxa_compra",
+    "sec_attribute_taxa_venda",
+    "sec_attribute_issuer",
+    "sec_attribute_maturity_date",
+    "sec_information_issuer_id",
+    "sec_information_class",
+    "sec_information_private_credit",
+    "sec_information_anbima_classification",
+    "sec_information_anbima_category",
+    "sec_information_anbima_subcategory",
+    "sec_anbima_origem_endpoint",
+    "sec_anbima_data_ref_consulta",
+    "sec_anbima_classe_raw",
+    "sec_anbima_subclasse_raw",
+    "sec_anbima_codigo_selic",
+    "sec_anbima_fonte_isin",
+    "port_id",
+    "port_tipo",
+]
+
+
+def montar_ds_anbima(base):
+    if base.empty:
+        return pd.DataFrame(columns=COLUNAS_DS)
+
+    ds = pd.DataFrame(index=base.index)
+
+    ds["port_name"] = PORT_NAME_PADRAO
+    ds["port_date"] = base["data_referencia"].where(base["data_referencia"].notna(), base["data_ref_consulta"])
+    ds["port_base_currency"] = PORT_BASE_CURRENCY
+    ds["port_nlv"] = pd.NA
+    ds["port_level"] = pd.NA
+    ds["port_link_uid"] = "ANBIMA"
+
+    ds["sec_attribute_status"] = "OK"
+    ds["sec_attribute_id"] = base["sec_id"]
+    ds["sec_attribute_symbol"] = base["symbol"]
+    ds["sec_attribute_quantity"] = base["quantidade"]
+    ds["sec_attribute_instrument_class"] = base["instrument_type"]
+    ds["sec_attribute_ticker"] = base["ticker"]
+    ds["sec_attribute_label"] = base["label"]
+    ds["sec_attribute_name"] = base["nome_ativo"]
+    ds["sec_attribute_isin"] = base["isin"]
+    ds["sec_attribute_exchange"] = "ANBIMA"
+    ds["sec_attribute_currency"] = "BRL"
+    ds["sec_attribute_fx_rate"] = 1
+    ds["sec_attribute_market_price"] = base["pu"]
+    ds["sec_attribute_market_value"] = pd.NA
+    ds["sec_attribute_market_value_in_base"] = pd.NA
+    ds["sec_attribute_instrument_type"] = base["instrument_type"]
+    ds["sec_attribute_instrument_subtype"] = base["subclasse_raw"]
+    ds["sec_attribute_asset_class"] = base["asset_class"]
+    ds["sec_attribute_asset_subclass"] = base["asset_subclass"]
+    ds["sec_attribute_error_type"] = pd.NA
+    ds["sec_attribute_error_message"] = pd.NA
+    ds["sec_attribute_maturity_date"] = base["data_vencimento"]
+    ds["sec_attribute_indexer"] = base["indexador"]
+    ds["sec_attribute_percent_index"] = base["percent_index"]
+    ds["sec_attribute_rate"] = base["taxa_indicativa"]
+    ds["sec_attribute_taxa_compra"] = base["taxa_compra"]
+    ds["sec_attribute_taxa_venda"] = base["taxa_venda"]
+    ds["sec_attribute_coupon"] = pd.NA
+    ds["sec_attribute_multiplier"] = pd.NA
+    ds["sec_attribute_premium"] = pd.NA
+    ds["sec_attribute_underlying"] = pd.NA
+    ds["sec_attribute_series"] = pd.NA
+    ds["sec_attribute_option_type"] = pd.NA
+    ds["sec_attribute_strike"] = pd.NA
+    ds["sec_attribute_issue_price"] = pd.NA
+    ds["sec_attribute_issue_date"] = base["data_emissao"]
+    ds["sec_attribute_issuer"] = base["emissor"]
+    ds["sec_attribute_issuer_type"] = pd.NA
+    ds["sec_attribute_cost_price"] = pd.NA
+    ds["sec_attribute_unrealized_pl"] = pd.NA
+    ds["sec_attribute_unrealized_pl_in_base"] = pd.NA
+    ds["sec_attribute_book"] = pd.NA
+    ds["sec_attribute_trader"] = pd.NA
+    ds["sec_attribute_trade_id"] = pd.NA
+    ds["sec_attribute_operation"] = pd.NA
+    ds["sec_attribute_accounting"] = pd.NA
+    ds["sec_attribute_warranty"] = pd.NA
+    ds["sec_attribute_return_date"] = pd.NA
+    ds["sec_attribute_settlement"] = pd.NA
+    ds["sec_attribute_look_through_reference"] = pd.NA
+
+    ds["sec_information_issuer_id"] = base["emissor"]
+    ds["sec_information_issuer_nav"] = pd.NA
+    ds["sec_information_corporate_governance_level_name"] = pd.NA
+    ds["sec_information_market_classification"] = pd.NA
+    ds["sec_information_foreign_investment"] = pd.NA
+    ds["sec_information_market_cap"] = pd.NA
+    ds["sec_information_tax_regime"] = pd.NA
+    ds["sec_information_class"] = base["classe_raw"]
+    ds["sec_information_suffix"] = pd.NA
+    ds["sec_information_fund_of_funds"] = pd.NA
+    ds["sec_information_pension"] = pd.NA
+    ds["sec_information_private_credit"] = base["asset_subclass"].astype(str).str.contains("Private", case=False, na=False)
+    ds["sec_information_target_market"] = pd.NA
+    ds["sec_information_investor_type"] = pd.NA
+    ds["sec_information_leverage"] = pd.NA
+    ds["sec_information_statute"] = pd.NA
+    ds["sec_information_adapted_icvm_175"] = pd.NA
+    ds["sec_information_administrator_reference"] = pd.NA
+    ds["sec_information_manager_reference"] = pd.NA
+    ds["sec_information_share_class"] = pd.NA
+    ds["sec_information_investment_entity"] = pd.NA
+    ds["sec_information_administration_fee"] = pd.NA
+    ds["sec_information_has_performance_fee"] = pd.NA
+    ds["sec_information_anbima_classification"] = base["classe_forcada"]
+    ds["sec_information_anbima_category"] = base["asset_class"]
+    ds["sec_information_anbima_subcategory"] = base["asset_subclass"]
+    ds["sec_information_offering_type"] = pd.NA
+    ds["sec_information_market_segment"] = pd.NA
+    ds["sec_information_law_12431_indicator"] = pd.NA
+
+    ds["sec_gross_exposure"] = pd.NA
+    ds["sec_net_exposure"] = pd.NA
+
+    ds["sec_anbima_origem_endpoint"] = base["origem_endpoint"]
+    ds["sec_anbima_data_ref_consulta"] = base["data_ref_consulta"]
+    ds["sec_anbima_classe_raw"] = base["classe_raw"]
+    ds["sec_anbima_subclasse_raw"] = base["subclasse_raw"]
+    ds["sec_anbima_codigo_selic"] = base["codigo_selic"]
+    # Proteção contra coluna duplicada após merges.
+    if "fonte_isin" in base.columns:
+        fonte_isin = base["fonte_isin"]
+
+        if isinstance(fonte_isin, pd.DataFrame):
+            fonte_isin = fonte_isin.bfill(axis=1).iloc[:, 0]
+
+        ds["sec_anbima_fonte_isin"] = fonte_isin
+    else:
+        ds["sec_anbima_fonte_isin"] = pd.NA
+
+    ds["port_id"] = "ANBIMA"
+    ds["port_tipo"] = "UNIVERSO_CADASTRAL"
+    ds["port_cnpj"] = pd.NA
+    ds["port_isin"] = pd.NA
+    ds["port_adm"] = pd.NA
+    ds["port_prazo_resgate"] = pd.NA
+
+    for col in COLUNAS_DS:
+        if col not in ds.columns:
+            ds[col] = pd.NA
+
+    return ds[COLUNAS_DS]
+
+
+def montar_cl_anbima(ds):
+    if ds.empty:
+        return pd.DataFrame(columns=COLUNAS_CL)
+
+    cl = ds.copy()
+
+    for col in COLUNAS_CL:
+        if col not in cl.columns:
+            cl[col] = pd.NA
+
+    return cl[COLUNAS_CL].drop_duplicates(
+        subset=["sec_attribute_symbol", "sec_attribute_id"],
+        keep="last",
+    ).reset_index(drop=True)
+
+
+def montar_pendencias_isin(ds):
+    if ds.empty:
+        return pd.DataFrame()
+
+    pend = ds[
+        ds["sec_attribute_isin"].isna()
+        | (ds["sec_attribute_isin"].astype(str).str.strip() == "")
+        | (ds["sec_attribute_isin"].astype(str).str.upper().isin(["NAN", "NONE", "<NA>", "NULL"]))
+    ].copy()
+
+    colunas = [
+        "sec_attribute_symbol",
+        "sec_attribute_ticker",
+        "sec_attribute_label",
+        "sec_attribute_name",
+        "sec_attribute_isin",
+        "sec_attribute_asset_class",
+        "sec_attribute_asset_subclass",
+        "sec_attribute_instrument_type",
+        "sec_attribute_indexer",
+        "sec_attribute_issuer",
+        "sec_anbima_origem_endpoint",
+        "sec_anbima_data_ref_consulta",
+        "sec_anbima_codigo_selic",
+        "sec_anbima_fonte_isin",
+    ]
+
+    for col in colunas:
+        if col not in pend.columns:
+            pend[col] = pd.NA
+
+    return pend[colunas].reset_index(drop=True)
+
+
+def montar_resumo(df_bruto, base, ds, cl, pendencias_isin, depara_isin, logs):
+    return pd.DataFrame([
+        {"indicador": "linhas_bruto_anbima", "valor": len(df_bruto)},
+        {"indicador": "linhas_base_normalizada", "valor": len(base)},
+        {"indicador": "linhas_ds_anbima", "valor": len(ds)},
+        {"indicador": "linhas_cl_anbima", "valor": len(cl)},
+        {"indicador": "linhas_depara_isin", "valor": len(depara_isin)},
+        {"indicador": "qtd_symbols", "valor": ds["sec_attribute_symbol"].nunique() if not ds.empty else 0},
+        {"indicador": "qtd_isins", "valor": ds["sec_attribute_isin"].nunique() if not ds.empty else 0},
+        {"indicador": "ativos_sem_isin", "valor": len(pendencias_isin)},
+        {"indicador": "qtd_asset_class", "valor": ds["sec_attribute_asset_class"].nunique() if not ds.empty else 0},
+        {"indicador": "qtd_asset_subclass", "valor": ds["sec_attribute_asset_subclass"].nunique() if not ds.empty else 0},
+        {"indicador": "qtd_instrument_type", "valor": ds["sec_attribute_instrument_type"].nunique() if not ds.empty else 0},
+        {"indicador": "consultas_ok", "valor": int((logs["status"] == "OK").sum()) if not logs.empty and "status" in logs.columns else 0},
+        {"indicador": "consultas_erro", "valor": int((logs["status"] == "ERRO").sum()) if not logs.empty and "status" in logs.columns else 0},
+        {"indicador": "data_processamento", "valor": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
+    ])
+
+
+def montar_resumo_classes(ds):
+    if ds.empty:
+        return pd.DataFrame()
+
+    return (
+        ds.groupby(
+            [
+                "sec_attribute_asset_class",
+                "sec_attribute_asset_subclass",
+                "sec_attribute_instrument_type",
+                "sec_anbima_origem_endpoint",
+                "sec_anbima_data_ref_consulta",
+            ],
+            dropna=False,
+        )
+        .agg(
+            linhas=("sec_attribute_symbol", "size"),
+            symbols=("sec_attribute_symbol", "nunique"),
+            isins=("sec_attribute_isin", "nunique"),
+        )
+        .reset_index()
+        .sort_values("linhas", ascending=False)
+    )
+
+
+def montar_dicionario_colunas(df):
+    if df.empty:
+        return pd.DataFrame()
+
+    linhas = []
+
+    grupo_col = "origem_endpoint" if "origem_endpoint" in df.columns else None
+
+    if grupo_col:
+        grupos = df.groupby(grupo_col, dropna=False)
+    else:
+        grupos = [("base", df)]
+
+    for origem, grupo in grupos:
+        for coluna in grupo.columns:
+            serie = grupo[coluna]
+            exemplos = (
+                serie.dropna()
+                .astype(str)
+                .drop_duplicates()
+                .head(6)
+                .tolist()
+            )
+
+            linhas.append({
+                "origem": origem,
+                "coluna": coluna,
+                "qtd_nao_nulo": int(serie.notna().sum()),
+                "qtd_unicos": int(serie.nunique(dropna=True)),
+                "exemplos": " | ".join(exemplos),
+            })
+
+    return pd.DataFrame(linhas).sort_values(["origem", "coluna"])
+
+
+# =============================================================================
+# EXCEL
+# =============================================================================
+
+def ajustar_larguras(ws):
+    for coluna in ws.columns:
+        letra = get_column_letter(coluna[0].column)
+        max_len = 0
+
+        for celula in coluna:
+            try:
+                valor = "" if celula.value is None else str(celula.value)
+                max_len = max(max_len, len(valor))
+            except Exception:
+                pass
+
+        largura = min(max(max_len + 2, 10), 55)
+        ws.column_dimensions[letra].width = largura
+
+
+def formatar_excel(caminho):
+    wb = load_workbook(caminho)
+
+    fill_header = PatternFill("solid", fgColor="0B1F45")
+    font_header = Font(color="FFFFFF", bold=True)
+    border = Border(
+        left=Side(style="thin", color="D9E2F3"),
+        right=Side(style="thin", color="D9E2F3"),
+        top=Side(style="thin", color="D9E2F3"),
+        bottom=Side(style="thin", color="D9E2F3"),
+    )
+
+    for ws in wb.worksheets:
+        ws.freeze_panes = "A2"
+        ws.sheet_view.showGridLines = False
+
+        for cell in ws[1]:
+            cell.fill = fill_header
+            cell.font = font_header
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = border
+
+        for row in ws.iter_rows(min_row=2):
+            for cell in row:
+                cell.border = border
+                cell.alignment = Alignment(vertical="center")
+
+                if isinstance(cell.value, float):
+                    cell.number_format = "0.0000"
+
+        ajustar_larguras(ws)
+
+    wb.save(caminho)
+
+
+def gerar_caminho_saida():
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    nome = f"anbima_everysk_like_com_reune_ida_isin_{timestamp}.xlsx"
+    return PASTA_SAIDA / nome
+
+
+def salvar_excel(
+    resumo,
+    resumo_classes,
+    ds,
+    cl,
+    pendencias_isin,
+    base,
+    bruto_precos,
+    bruto_reune_previas,
+    bruto_reune_negociacoes,
+    bruto_indices_isin,
+    depara_isin,
+    logs,
+    dicionario_precos,
+    dicionario_reune,
+    caminho,
+):
+    with pd.ExcelWriter(caminho, engine="openpyxl") as writer:
+        resumo.to_excel(writer, sheet_name="resumo_anbima", index=False)
+        resumo_classes.to_excel(writer, sheet_name="resumo_classes", index=False)
+        ds.to_excel(writer, sheet_name="DS_ANBIMA_UNIVERSO", index=False)
+        cl.to_excel(writer, sheet_name="CL_ANBIMA_UNIVERSO", index=False)
+        pendencias_isin.to_excel(writer, sheet_name="Pendencias_ISIN", index=False)
+        base.to_excel(writer, sheet_name="Base_Normalizada", index=False)
+        depara_isin.to_excel(writer, sheet_name="Depara_ISIN_Usado", index=False)
+        bruto_precos.to_excel(writer, sheet_name="Bruto_Precos_ANBIMA", index=False)
+        bruto_reune_previas.to_excel(writer, sheet_name="Bruto_REUNE_Previas", index=False)
+        bruto_reune_negociacoes.to_excel(writer, sheet_name="Bruto_REUNE_Neg", index=False)
+        bruto_indices_isin.to_excel(writer, sheet_name="Bruto_Indices_ISIN", index=False)
+        logs.to_excel(writer, sheet_name="Log_Consultas", index=False)
+        dicionario_precos.to_excel(writer, sheet_name="Dic_Precos", index=False)
+        dicionario_reune.to_excel(writer, sheet_name="Dic_REUNE", index=False)
+
+    formatar_excel(caminho)
+
+
+# =============================================================================
+# EXECUÇÃO
+# =============================================================================
+
+def executar():
+    print_bloco("ANBIMA - EVERYSK-LIKE COM ISIN VIA REUNE")
+
+    PASTA_PROJETO.mkdir(parents=True, exist_ok=True)
+    PASTA_SAIDA.mkdir(parents=True, exist_ok=True)
+    PASTA_CONFIG.mkdir(parents=True, exist_ok=True)
+    PASTA_BASES_ISIN.mkdir(parents=True, exist_ok=True)
+
+    print(f"Pasta projeto       : {PASTA_PROJETO}")
+    print(f"Pasta saída         : {PASTA_SAIDA}")
+    print(f"Credencial          : {ARQUIVO_CREDENCIAL}")
+    print(f"Ambiente            : {AMBIENTE}")
+    print(f"Dias úteis busca    : {QTD_DIAS_UTEIS_BUSCA}")
+    print(f"Usar REUNE Prévias  : {USAR_REUNE_PREVIAS}")
+    print(f"Usar REUNE Negoc.   : {USAR_REUNE_NEGOCIACOES}")
+
+    print_bloco("AUTENTICAÇÃO")
+    headers = montar_headers()
+    print("Autenticação OK.")
+
+    df_precos, log_precos = consultar_precos_anbima(headers)
+
+    df_reune_previas, log_reune_previas = consultar_reune_previas(headers)
+    df_reune_neg, log_reune_neg = consultar_reune_negociacoes(headers)
+    df_indices_isin, log_indices_isin = consultar_indices_isin(headers)
+
+    print_bloco("MONTANDO DE-PARA DE ISIN")
+    depara_isin = combinar_deparas_isin(df_reune_previas, df_reune_neg, df_indices_isin)
+
+    if depara_isin.empty:
+        print("Nenhum de-para de ISIN encontrado via REUNE/base externa.")
+    else:
+        print(f"De-para ISIN total: {len(depara_isin)} linhas")
+
+    print_bloco("NORMALIZANDO BASE PRINCIPAL")
+    base = montar_base_normalizada(df_precos)
+    base = aplicar_match_isin(base, depara_isin)
+
+    ds = montar_ds_anbima(base)
+    cl = montar_cl_anbima(ds)
+    pendencias_isin = montar_pendencias_isin(ds)
+
+    logs = pd.concat(
+        [log_precos, log_reune_previas, log_reune_neg, log_indices_isin],
+        ignore_index=True,
+        sort=False,
+    )
+
+    resumo = montar_resumo(
+        df_bruto=df_precos,
+        base=base,
+        ds=ds,
+        cl=cl,
+        pendencias_isin=pendencias_isin,
+        depara_isin=depara_isin,
+        logs=logs,
+    )
+
+    resumo_classes = montar_resumo_classes(ds)
+    dicionario_precos = montar_dicionario_colunas(df_precos)
+
+    if not df_reune_previas.empty:
+        tmp_reune = df_reune_previas.copy()
+        tmp_reune["origem_endpoint"] = "reune_previas"
+    else:
+        tmp_reune = pd.DataFrame()
+
+    dicionario_reune = montar_dicionario_colunas(tmp_reune)
+
+    print("")
+    print(f"Linhas preços          : {len(df_precos)}")
+    print(f"Linhas REUNE prévias   : {len(df_reune_previas)}")
+    print(f"Linhas REUNE negoc.    : {len(df_reune_neg)}")
+    print(f"Linhas índices ISIN    : {len(df_indices_isin)}")
+    print(f"Linhas de-para ISIN    : {len(depara_isin)}")
+    print(f"Linhas base            : {len(base)}")
+    print(f"Linhas DS              : {len(ds)}")
+    print(f"Ativos sem ISIN        : {len(pendencias_isin)}")
+
+    if not resumo_classes.empty:
+        print("")
+        print("Resumo por classe:")
+        print(resumo_classes.to_string(index=False))
+
+    if not pendencias_isin.empty:
+        print("")
+        print("Atenção: ainda existem ativos sem ISIN. Verifique a aba Pendencias_ISIN.")
+
+    print_bloco("SALVANDO EXCEL")
+    caminho_saida = gerar_caminho_saida()
+
+    salvar_excel(
+        resumo=resumo,
+        resumo_classes=resumo_classes,
+        ds=ds,
+        cl=cl,
+        pendencias_isin=pendencias_isin,
+        base=base,
+        bruto_precos=df_precos,
+        bruto_reune_previas=df_reune_previas,
+        bruto_reune_negociacoes=df_reune_neg,
+        bruto_indices_isin=df_indices_isin,
+        depara_isin=depara_isin,
+        logs=logs,
+        dicionario_precos=dicionario_precos,
+        dicionario_reune=dicionario_reune,
+        caminho=caminho_saida,
+    )
+
+    print(f"Excel gerado: {caminho_saida}")
+
+    print("")
+    print("Abas principais:")
+    print(" - resumo_anbima")
+    print(" - resumo_classes")
+    print(" - DS_ANBIMA_UNIVERSO")
+    print(" - CL_ANBIMA_UNIVERSO")
+    print(" - Pendencias_ISIN")
+    print(" - Depara_ISIN_Usado")
+    print(" - Bruto_REUNE_Previas")
+    print(" - Bruto_Indices_ISIN")
+    print(" - Log_Consultas")
+
+    print_bloco("SCRIPT FINALIZADO")
+
+
+if __name__ == "__main__":
+    try:
+        executar()
+    except Exception as e:
+        print_bloco("ERRO FATAL")
+        print(str(e))
+        traceback.print_exc()
+        raise
